@@ -40,6 +40,11 @@ class RawMatch(_Lenient):
     shown_by: Optional[str] = None  # the letters/words of raw_name that name this match's disease ('L', 'Lepto')
 
 
+class RawCover(_Lenient):
+    disease: Optional[str] = None  # one of the diseases the requested names are defined by
+    shown_by: Optional[str] = None  # the letters/words of raw_name that show it
+
+
 class RawEvent(_Lenient):
     raw_name: Optional[str] = None
     kind: Optional[str] = None
@@ -48,6 +53,12 @@ class RawEvent(_Lenient):
     interval_text: Optional[str] = None  # the words of raw_name that print the interval ('3 Yr', 'Annual')
     duration_months: Optional[int] = None
     matches: list[RawMatch] = Field(default_factory=list)
+    covers: list[RawCover] = Field(default_factory=list)  # diseases (of the requested names' definitions) it contains
+
+    @field_validator("covers", mode="before")
+    @classmethod
+    def _str_covers(cls, v):
+        return [{"disease": c} if isinstance(c, str) else c for c in v if c] if isinstance(v, list) else []
 
     @field_validator("matches", mode="before")
     @classmethod
@@ -181,7 +192,19 @@ class Result(BaseModel):
             fields = {f: v for f, v in party.model_dump().items() if v and f in _PARTY_FIELDS} if party else {}
             if fields:
                 out[k] = fields
+        doubts = document_reasons(self.meta)
+        if doubts:  # about the document as a whole (a pet left out, not a vaccine record): no single entry carries it
+            out["needsHumanReview"], out["reviewReasons"] = True, doubts
         return {**out, "duration": self.duration, "tokenUsage": self.tokenUsage.model_dump()}
+
+
+def document_reasons(meta: Meta, missed_rows: bool = True) -> list[str]:
+    """The review reasons that concern the whole document, not one vaccination entry. The per-event count and an
+    empty pet are left out (the entries show those); `missed_rows=False` also leaves out the possible missed rows,
+    which the entries of the names they print carry too."""
+    return [r for r in meta.reviewReasons
+            if not r.endswith("vaccination event(s) flagged") and r != "no vaccination events found"
+            and (missed_rows or not r.startswith("possible missed events"))]
 
 
 _PET_FIELDS = ("name", "species", "breed", "sex", "weight", "color", "microchipNumber")
@@ -237,7 +260,7 @@ def _vaccination(v: Vaccination, printed: list[VaccinationEvent]) -> dict:
            "expirationDate": out_expiry(v.expirationDate) if v.matchedComponents else None}
     if v.partialMatch:
         out["partialMatch"] = True
-    if v.needsHumanReview and v.matchedComponents:
+    if v.needsHumanReview:  # also a name with no matched row whose printed line may have been dropped
         out["needsHumanReview"] = True
     comps = {(e.rawName, e.dateAdministered, e.dueDate if e.dueDateSource == "document" else None): _component(e)
              for e in printed if e.target == v.name}

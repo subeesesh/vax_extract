@@ -158,20 +158,56 @@ def serialize_page(tokens: list[Token], col_gap_chars: float = 1.5) -> str:
     rows = [r for r in rows if r]
     rows = _join_wrapped_cells(rows, med_h, stacked)
 
-    lines, prev_bottom = [], None
+    lines, prev_bottom, header = [], None, None
     for row in rows:
         row.sort(key=lambda t: t.x0)
         char_w = sum(t.x1 - t.x0 for t in row) / max(1, sum(len(t.text) for t in row))
-        parts = [row[0].text]
+        cells = [[row[0]]]  # tokens of each cell, split where the gap is a column gap
         for a, b in zip(row, row[1:]):
-            parts.append(" | " if (b.x0 - a.x1) > col_gap_chars * char_w or _style_break(a, b) else " ")
-            parts.append(b.text)
+            if (b.x0 - a.x1) > col_gap_chars * char_w or _style_break(a, b):
+                cells.append([b])
+            else:
+                cells[-1].append(b)
         top, bottom = min(t.y0 for t in row), max(t.y1 for t in row)
         if prev_bottom is not None and (top - prev_bottom) > 1.5 * med_h:
             lines.append("")
-        lines.append("".join(parts))
+            header = None
+        texts = [" ".join(t.text for t in c) for c in cells]
+        if header is not None and len(cells) < len(header):
+            texts = _under_header(cells, texts, header) or texts
+        elif len(cells) >= 3 and not any(re.search(r"\d", s) for s in texts) and all(len(s.split()) <= 4 for s in texts):
+            header = [(min(t.x0 for t in c), max(t.x1 for t in c)) for c in cells]  # 'Item | Given | Due'
+        elif len(cells) > len(header or []):
+            header = None
+        lines.append("".join(texts[:1] + [" |" + (" " + s if s else "") for s in texts[1:]]).lstrip())
         prev_bottom = bottom
     return "\n".join(lines)
+
+
+def _under_header(cells: list[list[Token]], texts: list[str], header: list[tuple[float, float]]) -> list[str] | None:
+    """A table row with fewer cells than its header row: put each date in the column it sits under and keep the
+    skipped columns as empty cells. 'Lepto Booster | 03/28/2026' printed under 'Item | Given | Due' with the date
+    in the Due column becomes 'Lepto Booster | | 03/28/2026', so the date is not taken for the given date. Other
+    cells take the next column in order. None (leave the row as it is) when the row has no date or the cells do
+    not fit the columns in order."""
+    if not any(_FULL_DATE.match(s.strip()) for s in texts):
+        return None
+    out: list[str] = []
+    for c, s in zip(cells, texts):
+        col = len(out)
+        if _FULL_DATE.match(s.strip()):
+            x0, x1 = min(t.x0 for t in c), max(t.x1 for t in c)
+            overlap = [min(x1, h1) - max(x0, h0) for h0, h1 in header]
+            best = max(range(len(header)), key=lambda i: overlap[i])
+            if overlap[best] <= 0:  # under no header: the nearest by centre
+                best = min(range(len(header)), key=lambda i: abs((x0 + x1) / 2 - sum(header[i]) / 2))
+            if best < col:
+                return None
+            col = best
+        if col >= len(header):
+            return None
+        out += [""] * (col - len(out)) + [s]
+    return out
 
 
 def serialize(pages: list[list[Token]]) -> str:

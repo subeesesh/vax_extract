@@ -64,4 +64,6 @@ Notes
   a date the document does not print is left out (never calculated).
 - Requested but not on the document: dateAdministered and expirationDate are null, matchedComponents is [].
 - partialMatch / needsHumanReview appear only when true (partialMatch: the printed rows cover only part of the name).
+- A top-level needsHumanReview: true with reviewReasons: [...] appears only when the document as a whole is in doubt
+  (a pet named on it was not extracted, it is not a vaccine record, a printed row may have been missed).
 - Empty pet / owner / clinic / veterinarian fields are left out. There is no confidence score.

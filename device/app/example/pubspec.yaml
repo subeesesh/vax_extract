@@ -1,0 +1,29 @@
+name: vax_ocr_check
+description: "Headless Windows runner: reads raw pixel dumps with vax_ocr and writes a tokens bundle for tools/device_tokens.py compare."
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  vax_ocr:
+    path: ..
+
+hooks:
+  user_defines:
+    dartcv4:
+      parallel_jobs: 2
+      include_modules:
+        - imgproc
+        - imgcodecs   # VaxExtractor decodes JPEG/PNG/WebP/BMP files (libjpeg-turbo, libwebp: as the server's PIL)
+      exclude_modules:
+        - videoio
+        - dnn
+      windows:
+        use_opencl: false
+
+flutter:
+  uses-material-design: false

@@ -1,0 +1,22 @@
+name: vax_ocr
+description: "On-device OCR for vaccine certificates: the server's RapidOCR reading, step for step (docs/TOKEN_SPEC.md)."
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.38.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_onnxruntime: 1.9.0
+  opencv_dart: 2.2.2
+  pdfium_dart: 0.4.1
+  ffi: ^2.1.0
+  http: ^1.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

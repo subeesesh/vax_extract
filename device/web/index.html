@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCR Bench</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#1d1d1b; --mute:#6b6b66; --line:#e3e2dd; --accent:#2f6fde; --ok:#1f8a4c; --warn:#b86e00; --bad:#c23b2e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151514; --card:#1f1f1d; --ink:#ecebe6; --mute:#a09f98; --line:#34332f; --accent:#6e9ff0; --ok:#4cc27d; --warn:#e3a44a; --bad:#f07a6e; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--mute); margin: 0 0 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .env { display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 6px 16px; font-size: 14px; }
+  .env b { font-weight: 600; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  button, select, input[type=number] { font: inherit; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; }
+  input[type=number] { width: 72px; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .log { font: 13px/1.5 ui-monospace, Consolas, monospace; color: var(--mute); white-space: pre-wrap; max-height: 160px; overflow: auto; margin-top: 10px; }
+  .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .stat { border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .stat .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .k { color: var(--mute); font-size: 13px; }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  progress { width: 220px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>OCR Bench</h1>
+  <p class="sub">Runs the server's OCR (same models, same steps) on this device's own CPU or GPU and times it. Results download as a bundle for <code>tools/device_tokens.py compare</code>.</p>
+
+  <section>
+    <h2>This device</h2>
+    <div class="env" id="env">Checking…</div>
+  </section>
+
+  <section>
+    <h2>1. Engine</h2>
+    <div class="row">
+      <label>Backend <select id="ep"><option value="webgpu">WebGPU (GPU)</option><option value="wasm">WASM (CPU)</option></select></label>
+      <label>CPU threads <input id="threads" type="number" min="1" max="32"></label>
+      <button id="apply">Apply (reloads)</button>
+      <button id="load" class="primary">Load models</button>
+      <progress id="prog" max="1" value="0" hidden></progress>
+    </div>
+    <div class="log" id="log"></div>
+  </section>
+
+  <section>
+    <h2>2. Documents</h2>
+    <div class="row">
+      <input id="files" type="file" accept="image/*" multiple>
+      <label>Repeat <input id="repeat" type="number" min="1" max="10" value="1"></label>
+      <button id="run" class="primary" disabled>Run</button>
+      <span id="runstate" class="sub" style="margin:0"></span>
+    </div>
+    <p class="sub" style="margin:8px 0 0">Images only (PDFs need the text-layer path, not part of this bench). The first file after loading includes one-off GPU shader compilation; the medians below are robust to it.</p>
+  </section>
+
+  <section id="results" hidden>
+    <h2>3. Results</h2>
+    <div class="stats" id="stats"></div>
+    <div class="row" style="margin-bottom:10px">
+      <button id="dlBundle">Download tokens bundle (.json)</button>
+      <button id="dlCsv">Download timings (.csv)</button>
+      <button id="copy">Copy summary</button>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>File</th><th>Size</th><th>Decode</th><th>Preprocess</th><th>Detect</th><th>Recognise</th><th>Total</th><th>Tokens</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table></div>
+  </section>
+</main>
+
+<script src="/ocr-bench/vendor/opencv.js"></script>
+<script src="/ocr-bench/vendor/clipper.js"></script>
+<script type="module">
+import * as ort from "/ocr-bench/vendor/ort.webgpu.min.mjs";
+import { createOcr } from "/ocr-bench/ocr.js";
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const cores = navigator.hardwareConcurrency || 4;
+const ep = params.get("ep") || (navigator.gpu ? "webgpu" : "wasm");
+const threads = Math.max(1, Number(params.get("threads")) || Math.min(cores, 8));
+$("ep").value = ep; $("threads").value = threads;
+const log = (msg, cls = "") => { const d = document.createElement("div"); d.textContent = msg; if (cls) d.className = cls; $("log").append(d); $("log").scrollTop = 1e9; };
+const ms = (v) => `${Math.round(v)} ms`;
+
+// ---------------------------------------------------------------- environment
+let gpuInfo = "not available";
+async function showEnv() {
+  if (navigator.gpu) {
+    try {
+      const a = await navigator.gpu.requestAdapter();
+      const i = a?.info || (a?.requestAdapterInfo ? await a.requestAdapterInfo() : null);
+      gpuInfo = a ? [i?.vendor, i?.architecture, i?.device, i?.description].filter(Boolean).join(" · ") || "available" : "no adapter";
+    } catch (e) { gpuInfo = "error: " + e.message; }
+  }
+  const iso = self.crossOriginIsolated;
+  $("env").innerHTML = [
+    ["Browser", navigator.userAgent.replace(/^Mozilla\/5\.0 /, "")],
+    ["CPU cores", cores], ["Memory", navigator.deviceMemory ? `≥ ${navigator.deviceMemory} GB` : "not reported"],
+    ["WebGPU", gpuInfo], ["Multi-thread WASM", iso ? "<span class=ok>yes (cross-origin isolated)</span>" : "<span class=bad>no: page not cross-origin isolated</span>"],
+    ["Secure context", isSecureContext ? "<span class=ok>yes</span>" : "<span class=bad>no: use https or localhost (WebGPU and threads need it)</span>"],
+  ].map(([k, v]) => `<div><b>${k}:</b> ${v}</div>`).join("");
+}
+showEnv();
+
+$("apply").onclick = () => { location.search = `?ep=${$("ep").value}&threads=${$("threads").value}`; };
+
+// ---------------------------------------------------------------- loading
+async function fetchCached(url, label, onBytes) {
+  let cache = null;
+  try { cache = await caches.open("ocr-bench-v1"); const hit = await cache.match(url); if (hit) return { buf: new Uint8Array(await hit.arrayBuffer()), cached: true }; } catch { cache = null; }
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${label}: HTTP ${r.status}`);
+  const total = Number(r.headers.get("content-length")) || 0, reader = r.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onBytes(got, total); }
+  const buf = new Uint8Array(got);
+  let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  try { await cache?.put(url, new Response(buf)); } catch { /* storage full or blocked: fine */ }
+  return { buf, cached: false };
+}
+
+let ocr = null, loadInfo = {};
+async function waitForCv() {
+  if (globalThis.cv instanceof Promise) globalThis.cv = await globalThis.cv;
+  if (!globalThis.cv?.Mat) await new Promise((r) => { globalThis.cv.onRuntimeInitialized = r; });
+  return globalThis.cv;
+}
+
+$("load").onclick = async () => {
+  $("load").disabled = true; $("prog").hidden = false;
+  try {
+    const t0 = performance.now();
+    ort.env.wasm.wasmPaths = "/ocr-bench/vendor/";
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? threads : 1;
+    const cv = await waitForCv();
+    log(`OpenCV.js ready in ${ms(performance.now() - t0)}`);
+    const sizes = {};
+    const progress = (name) => (got, total) => { sizes[name] = [got, total]; const all = Object.values(sizes); $("prog").value = all.reduce((a, s) => a + s[0], 0) / Math.max(1, all.reduce((a, s) => a + (s[1] || s[0]), 0)); };
+    const t1 = performance.now();
+    const [det, rec, keys] = await Promise.all([
+      fetchCached("/ocr-bench/models/det.onnx", "detector", progress("det")),
+      fetchCached("/ocr-bench/models/rec.onnx", "recogniser", progress("rec")),
+      fetch("/ocr-bench/models/rec_keys.json").then((r) => r.json()),
+    ]);
+    const mb = (det.buf.length + rec.buf.length) / 1e6;
+    loadInfo.download = performance.now() - t1;
+    log(`Models: ${mb.toFixed(1)} MB in ${ms(loadInfo.download)}${det.cached && rec.cached ? " (from browser cache)" : ""}`);
+    const t2 = performance.now();
+    ocr = await createOcr({ ort, cv, Clipper: globalThis.ClipperLib, det: det.buf, rec: rec.buf, keys,
+                            executionProviders: ep === "webgpu" ? ["webgpu"] : ["wasm"] });
+    loadInfo.init = performance.now() - t2;
+    log(`Sessions created (${ep}${ep === "wasm" ? `, ${ort.env.wasm.numThreads} threads` : ""}) in ${ms(loadInfo.init)}`, "ok");
+    // warm-up: compile kernels / shaders on a small synthetic page so the first real file is not penalised
+    const t3 = performance.now();
+    await ocr.readPage(syntheticPage());
+    loadInfo.warmup = performance.now() - t3;
+    log(`Warm-up page: ${ms(loadInfo.warmup)}`);
+    $("run").disabled = false;
+  } catch (e) {
+    log(`Failed: ${e.message || e}`, "bad"); console.error(e);
+    $("load").disabled = false;
+  }
+  $("prog").hidden = true;
+};
+
+function syntheticPage() {
+  const c = new OffscreenCanvas(900, 300), g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, 900, 300); g.fillStyle = "#000"; g.font = "32px sans-serif";
+  g.fillText("RABIES 3YR      08/10/2026      08/10/2029", 30, 90);
+  g.fillText("DHPP 1YR        01/02/2026      01/02/2027", 30, 180);
+  const d = g.getImageData(0, 0, 900, 300);
+  return { data: d.data, width: 900, height: 300, channels: 4 };
+}
+
+// ---------------------------------------------------------------- running
+const results = [], bundle = {};
+async function decode(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: "from-image", colorSpaceConversion: "none", premultiplyAlpha: "none" });
+  const c = new OffscreenCanvas(bmp.width, bmp.height), g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0);
+  const d = g.getImageData(0, 0, bmp.width, bmp.height);
+  bmp.close();
+  return { data: d.data, width: d.width, height: d.height, channels: 4 };
+}
+
+$("run").onclick = async () => {
+  const files = [...$("files").files].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) { $("runstate").textContent = "Choose some images first."; return; }
+  $("run").disabled = true;
+  const reps = Math.max(1, Number($("repeat").value) || 1);
+  for (let r = 0; r < reps; r++) {
+    for (const [i, f] of files.entries()) {
+      $("runstate").textContent = `Run ${r + 1}/${reps} · ${i + 1}/${files.length}: ${f.name}`;
+      try {
+        const t0 = performance.now();
+        const px = await decode(f);
+        const tDecode = performance.now() - t0;
+        const page = await ocr.readPage(px);
+        const { times, ...pageOut } = page;
+        results.push({ name: f.name, w: px.width, h: px.height, decode: tDecode, ...times, total: tDecode + times.total, tokens: page.tokens.length });
+        bundle[f.name] = { version: 1, kind: "image", engine: `ocr.js/${ep}${ep === "wasm" ? "-" + ort.env.wasm.numThreads + "t" : ""}`,
+                           ocrSeconds: +((tDecode + times.total) / 1000).toFixed(3), pages: [pageOut] };
+      } catch (e) {
+        results.push({ name: f.name, error: String(e.message || e) }); console.error(e);
+      }
+      render();
+      await new Promise((res) => setTimeout(res));  // let the page repaint
+    }
+  }
+  $("runstate").textContent = `Done: ${results.length} pages.`;
+  $("run").disabled = false;
+};
+
+const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : NaN; };
+const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+
+function summary() {
+  const ok = results.filter((r) => !r.error), col = (k) => ok.map((r) => r[k]);
+  return { n: ok.length, errors: results.length - ok.length, median: median(col("total")), p90: pct(col("total"), 0.9),
+           decode: median(col("decode")), pre: median(col("pre")), det: median(col("det")), rec: median(col("rec")) };
+}
+
+function render() {
+  $("results").hidden = false;
+  const s = summary();
+  $("stats").innerHTML = [["Median per page", ms(s.median)], ["90th percentile", ms(s.p90)], ["Preprocess (median)", ms(s.pre)],
+                          ["Detect (median)", ms(s.det)], ["Recognise (median)", ms(s.rec)], ["Pages", `${s.n}${s.errors ? ` · ${s.errors} failed` : ""}`]]
+    .map(([k, v]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
+  $("tbody").innerHTML = results.map((r) => r.error
+    ? `<tr><td title="${r.name}">${r.name}</td><td colspan="7" class="bad" style="text-align:left">${r.error}</td></tr>`
+    : `<tr><td title="${r.name}">${r.name}</td><td>${r.w}×${r.h}</td><td>${ms(r.decode)}</td><td>${ms(r.pre)}</td><td>${ms(r.det)}</td><td>${ms(r.rec)}</td><td><b>${ms(r.total)}</b>${r.rotated ? " ↻" : ""}</td><td>${r.tokens}</td></tr>`).join("");
+}
+
+function download(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const tag = () => `${ep}${ep === "wasm" ? "-" + ort.env.wasm.numThreads + "t" : ""}`;
+$("dlBundle").onclick = () => download(`ocr-bench-${tag()}.json`, JSON.stringify(bundle), "application/json");
+$("dlCsv").onclick = () => download(`ocr-bench-${tag()}.csv`,
+  ["file,width,height,decode_ms,preprocess_ms,detect_ms,recognise_ms,total_ms,tokens,error",
+   ...results.map((r) => [JSON.stringify(r.name), r.w ?? "", r.h ?? "", ...["decode", "pre", "det", "rec", "total"].map((k) => r[k] != null ? Math.round(r[k]) : ""), r.tokens ?? "", JSON.stringify(r.error || "")].join(","))].join("\n"), "text/csv");
+$("copy").onclick = async () => {
+  const s = summary();
+  const text = `OCR bench · ${tag()} · ${cores} cores · GPU: ${gpuInfo}\n${navigator.userAgent}\n` +
+    `pages ${s.n} · median ${ms(s.median)} · p90 ${ms(s.p90)} · preprocess ${ms(s.pre)} · detect ${ms(s.det)} · recognise ${ms(s.rec)}\n` +
+    `model download ${ms(loadInfo.download || 0)} · session init ${ms(loadInfo.init || 0)} · warm-up ${ms(loadInfo.warmup || 0)}`;
+  try { await navigator.clipboard.writeText(text); $("copy").textContent = "Copied"; } catch { prompt("Copy:", text); }
+  setTimeout(() => { $("copy").textContent = "Copy summary"; }, 1500);
+};
+</script>
+</body>
+</html>

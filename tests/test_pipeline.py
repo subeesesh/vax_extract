@@ -1,8 +1,8 @@
 from datetime import date
 
-import fitz
 import numpy as np
 
+from pdfgen import Text, lines_pdf, make
 from vaxextract import ingest, llm as llm_mod
 from vaxextract.layout import Token, polygon_to_token, serialize_page
 from vaxextract.pipeline import Config, extract_bytes
@@ -12,13 +12,7 @@ from vaxextract.schema import RawExtraction
 
 
 def make_pdf(lines):
-    doc = fitz.open()
-    page = doc.new_page()
-    y = 72
-    for ln in lines:
-        page.insert_text((60, y), ln, fontsize=11)
-        y += 18
-    return doc.tobytes()
+    return lines_pdf(lines)
 
 
 def test_layout_rows_and_columns():
@@ -174,6 +168,19 @@ def test_layout_keeps_tightly_spaced_rows_apart():
         "10/3/2024 | Lyme Annual (on own) | 10/15/2026", "10/3/2024 | Lepto Annual (on own) inc PE 10/15/2026"]
 
 
+def test_layout_keeps_empty_given_cell_under_header():
+    # 4c52321d: a reminder table whose rows print only a due date; without the empty Given cell the date reads
+    # as a given date
+    toks = [Token("Item", 10, 100, 60, 120), Token("Given", 400, 100, 460, 120), Token("Due", 560, 100, 600, 120),
+            Token("Lepto Booster", 10, 130, 200, 150), Token("03/28/2026", 540, 130, 640, 150),
+            Token("City License", 10, 160, 180, 180), Token("03/07/2026", 380, 160, 480, 180),
+            Token("03/07/2027", 540, 160, 640, 180),
+            Token("Rabies", 10, 190, 90, 210), Token("03/07/2026", 380, 190, 480, 210)]
+    assert serialize_page(toks).splitlines() == [
+        "Item | Given | Due", "Lepto Booster | | 03/28/2026", "City License | 03/07/2026 | 03/07/2027",
+        "Rabies | 03/07/2026"]
+
+
 def test_layout_follows_tilted_table_rows():
     # bent photo: the table tilts ~5.6 deg (straight page elsewhere), so each name sits ~44 px and each due date
     # ~80 px below its own given date, while rows are only 30 px apart (polygons from RapidOCR)
@@ -198,31 +205,22 @@ def _words(n):
 
 
 def test_text_layer_badge_split_from_name():
-    doc = fitz.open()
-    page = doc.new_page()
-    page.insert_text((60, 72), _words(20), fontsize=9)
-    page.insert_text((60, 100), "DA2PP vaccine", fontsize=9, color=(0.2, 0.2, 0.2))
-    page.insert_text((128, 100), "Historical", fontsize=10, color=(0.3, 0.3, 0.9))
-    page.insert_text((300, 100), "Aug 30, 2024", fontsize=9, color=(0.2, 0.2, 0.2))
-    d = ingest.load(doc.tobytes(), lambda: None)
+    pdf = make([[Text(60, 72, _words(20), 9), Text(60, 100, "DA2PP vaccine", 9, (0.2, 0.2, 0.2)),
+                 Text(128, 100, "Historical", 10, (0.3, 0.3, 0.9)), Text(300, 100, "Aug 30, 2024", 9, (0.2, 0.2, 0.2))]])
+    d = ingest.load(pdf, lambda: None)
     assert "DA2PP vaccine | Historical | Aug 30, 2024" in serialize_page(d.pages[0].tokens)
 
 
 def test_text_layer_wrapped_cell_rejoined():
-    doc = fitz.open()
-    page = doc.new_page()
-    page.insert_text((60, 72), _words(20), fontsize=9)
-    page.insert_textbox(fitz.Rect(60, 90, 260, 130), "DIST/PARVO/C (3 YR) / LEPTO (1\nYR)", fontsize=10)
-    page.insert_text((300, 100), "6/17/2025", fontsize=10)
-    d = ingest.load(doc.tobytes(), lambda: None)
+    pdf = make([[Text(60, 72, _words(20), 9), Text(60, 100, "DIST/PARVO/C (3 YR) / LEPTO (1", 10),
+                 Text(60, 112, "YR)", 10), Text(300, 100, "6/17/2025", 10)]])
+    d = ingest.load(pdf, lambda: None)
     assert "DIST/PARVO/C (3 YR) / LEPTO (1 YR) | 6/17/2025" in serialize_page(d.pages[0].tokens)
 
 
 def test_long_text_pdf_read_past_ocr_page_limit():
-    doc = fitz.open()
-    for i in range(12):
-        doc.new_page().insert_text((60, 72), f"page{i} " + _words(20), fontsize=9)
-    assert len(ingest.load(doc.tobytes(), lambda: None, max_pages=10).pages) == 12
+    pdf = make([[Text(60, 72, f"page{i} " + _words(20), 9)] for i in range(12)])
+    assert len(ingest.load(pdf, lambda: None, max_pages=10).pages) == 12
 
 
 class _FakeOcr:
@@ -231,11 +229,7 @@ class _FakeOcr:
 
 
 def _text_pdf(text, render_mode=0):
-    doc = fitz.open()
-    page = doc.new_page()
-    for i, ln in enumerate(text.splitlines()):
-        page.insert_text((60, 72 + i * 18), ln, fontsize=11, render_mode=render_mode)
-    return doc.tobytes()
+    return lines_pdf(text.splitlines(), mode=render_mode)
 
 
 _CERT = "\n".join(["Vaccination Certificate for Gracie", "Rabies Vaccination 3yr given 10/12/2026"]
@@ -319,3 +313,23 @@ def test_reads_disagreeing_on_document_type_keep_the_dates_and_flag(monkeypatch)
     res = extract_bytes(pdf, Config(primary=LlmConfig("u", "k", "m")), today=date(2026, 10, 2))
     assert len(calls) == 2 and res.data.pets[0].events and res.meta.needsHumanReview
     assert any("not a vaccine record?" in r for r in res.meta.reviewReasons)
+
+
+def test_failed_retry_keeps_the_first_read(monkeypatch):
+    # the optional second try hits the rate limit: the first answer is still returned, with its review reason
+    from vaxextract.llm import LlmError
+    pdf = make_pdf(["Mila McAuliffe's Reminders", "Lyme Booster | 6/4/2026", "Ollie McAuliffe's Reminders",
+                    "Lyme Vaccine | 1/6/2027"] + [f"filler {i}" for i in range(20)])
+    ollie = {"name": "Ollie", "events": [{"raw_name": "Lyme Vaccine", "due_date": "1/6/2027"}]}
+    calls = []
+
+    def fake(cfg, text, targets=None):
+        calls.append(1)
+        if len(calls) > 1:
+            raise LlmError("429")
+        return RawExtraction.model_validate({"pets": [ollie]}), {}
+
+    monkeypatch.setattr(llm_mod, "extract", fake)
+    res = extract_bytes(pdf, Config(primary=LlmConfig("u", "k", "m")), today=date(2026, 10, 2))
+    assert len(calls) == 2 and [p.name for p in res.data.pets] == ["Ollie"]
+    assert res.to_output()["reviewReasons"] == ["pet named in the document but not extracted: Mila"]

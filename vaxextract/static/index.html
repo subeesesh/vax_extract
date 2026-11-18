@@ -209,6 +209,7 @@ pre { margin: 0 0 12px; padding: 14px; max-height: 420px; overflow: auto; backgr
     <div class="go">
       <button id="go" type="button" disabled>Check record</button>
       <label class="mode"><input type="checkbox" id="layoutOnly"> Layout only (no LLM)</label>
+      <label class="mode"><input type="checkbox" id="serverRead"> Read on the server</label>
       <span id="goHint" aria-live="polite"></span>
     </div>
 
@@ -242,7 +243,16 @@ function span(days) {
 }
 const SOON_DAYS = 30;
 
-let file = null, previewUrl = null, names = [], selected = new Set(), lastResult = null;
+let file = null, previewUrl = null, names = [], selected = new Set(), lastResult = null, lastVia = null;
+
+// ---------- reading on this device (vax-extract.js); the file is uploaded when the device can't read it ----------
+const STAGES = { loading: "Getting the reader ready (first time only)", reading: "Reading on this device",
+                 extracting: "Checking the vaccines", uploading: "Uploading and reading on the server" };
+let vaxPromise = null;
+const vax = () => (vaxPromise ??= import("/ocr-bench/vax-extract.js").then(({ createExtractor }) => createExtractor({
+  onStage: (s) => { const w = $("#stage"); if (w) w.textContent = STAGES[s] || s; },
+})));
+const serverRead = () => $("#serverRead").checked;
 const custom = () => store.get("vax.custom", []);
 
 // ---------- required vaccines ----------
@@ -298,6 +308,7 @@ function setFile(f) {
   $("#fsize").textContent = f.size > 1048576 ? `${(f.size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(f.size / 1024))} KB`;
   drop.hidden = true; $("#shown").hidden = false;
   updateGo();
+  if (!serverRead()) vax().then((v) => v.supported() && v.warmUp()).catch(() => {}); // load the reader while the user picks vaccines
 }
 $("#file").onchange = (e) => setFile(e.target.files[0]);
 $("#swap").onclick = () => $("#file").click();
@@ -308,6 +319,8 @@ document.addEventListener("drop", (e) => setFile(e.dataTransfer?.files?.[0]));
 const layoutOnly = () => $("#layoutOnly").checked;
 $("#layoutOnly").checked = store.get("vax.layoutOnly", false);
 $("#layoutOnly").onchange = () => { store.set("vax.layoutOnly", layoutOnly()); updateGo(); };
+$("#serverRead").checked = store.get("vax.serverRead", false);
+$("#serverRead").onchange = () => store.set("vax.serverRead", serverRead());
 
 function updateGo() {
   $("#go").disabled = !file;
@@ -327,15 +340,22 @@ $("#go").onclick = async () => {
   $("#go").disabled = true;
   const t0 = performance.now();
   $("#out").innerHTML = `<div class="waiting"><strong>Reading ${esc(file.name)}</strong>
-    <p>Usually under ${only ? 5 : 15} seconds. <span id="tick">0</span> s so far.</p><div class="track"><i></i></div></div>`;
+    <p><span id="stage">${only || serverRead() ? "Reading on the server" : "Starting"}</span>. Usually under ${only ? 5 : 15} seconds. <span id="tick">0</span> s so far.</p><div class="track"><i></i></div></div>`;
   const timer = setInterval(() => { const t = $("#tick"); if (t) t.textContent = Math.round((performance.now() - t0) / 1000); }, 500);
   let status = 0;
   try {
-    const r = await fetch(only ? "/api/layout" : "/api/extract", { method: "POST", body: fd });
-    status = r.status;
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.detail || `The server answered ${r.status}.`);
-    lastResult = body; only ? renderLayout(body) : render(body);
+    if (only || serverRead()) {
+      const r = await fetch(only ? "/api/layout" : "/api/extract", { method: "POST", body: fd });
+      status = r.status;
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.detail || `The server answered ${r.status}.`);
+      lastResult = body; lastVia = { via: "upload" };
+    } else {
+      const v = await vax();
+      const res = await v.extract(file, { targets, full: true }).catch((e) => { status = e.status || 0; throw e; });
+      lastResult = res.result; lastVia = res;
+    }
+    only ? renderLayout(lastResult) : render(lastResult);
   } catch (err) {
     // the photo hint only helps when the file itself couldn't be read (422), not for LLM/quota errors
     $("#out").innerHTML = `<div class="failed"><strong>The record couldn't be read.</strong>
@@ -439,6 +459,7 @@ function render(res) {
     ${clinic ? `<div><dt>Clinic</dt><dd>${esc(clinic)}</dd></div>` : ""}
     ${vet ? `<div><dt>Vet</dt><dd>${esc(vet)}</dd></div>` : ""}
     <div><dt>Read in</dt><dd>${res.duration.toFixed(1)} s</dd></div>
+    <div><dt>Read on</dt><dd title="${esc(lastVia?.fallback || "")}">${lastVia?.via === "device" ? `this device (${(lastVia.readSeconds ?? 0).toFixed(1)} s)` : lastVia?.fallback ? "the server (fallback)" : "the server"}</dd></div>
     <div><dt>Pages</dt><dd>${meta.pages}</dd></div>
   </dl>
   ${meta.layoutText ? `<details open style="margin-top:16px"><summary>Layout text <span>what the OCR read and the LLM received</span></summary>

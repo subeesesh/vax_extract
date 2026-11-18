@@ -92,7 +92,18 @@ def extract_bytes(data: bytes, cfg: Config, today: Optional[date] = None,
     """`targets`: the requested vaccine names (per request) that extracted rows are mapped to."""
     t0 = time.time()
     doc, text = read_layout(data, cfg.ocr_engine, cfg.max_pages, cfg.min_text_layer_words)
-    t_ocr = time.time() - t0
+    return _extract(doc, text, cfg, today, targets, t0, time.time() - t0)
+
+
+def extract_document(doc: ingest.Document, cfg: Config, today: Optional[date] = None,
+                     targets: Optional[list[str]] = None, ocr_seconds: float = 0.0) -> Result:
+    """A document already read elsewhere (device tokens, see tokens.py): layout -> LLM -> rules, exactly as
+    for a file read here. `ocr_seconds` is the time the device reported for reading it."""
+    t0 = time.time()
+    return _extract(doc, serialize([p.tokens for p in doc.pages]), cfg, today, targets, t0 - ocr_seconds, ocr_seconds)
+
+
+def _extract(doc: ingest.Document, text: str, cfg: Config, today, targets, t0: float, t_ocr: float) -> Result:
     sources = {p.source for p in doc.pages}
     meta_base = {"pages": len(doc.pages), "source": sources.pop() if len(sources) == 1 else "mixed"}
     usage = TokenUsage()
@@ -104,7 +115,10 @@ def extract_bytes(data: bytes, cfg: Config, today: Optional[date] = None,
             # the model sometimes answers with zero events for a page that plainly lists dated vaccines (same
             # text, same prompt, temperature 0): one more try, keep the better answer (a configured fallback
             # tier already handles this case)
-            again = _run("primary", cfg.primary, text, today, targets, usage, meta_base)
+            try:
+                again = _run("primary", cfg.primary, text, today, targets, usage, meta_base)
+            except LlmError:  # the second try is optional (rate limit, timeout): the first read stands
+                again = result
             if _not_record(result) != _not_record(again):
                 # one read says it is no vaccine record (a software screen), the other found vaccines: keep the
                 # vaccines, but a person decides

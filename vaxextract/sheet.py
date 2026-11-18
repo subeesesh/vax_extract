@@ -11,7 +11,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from .schema import Result, out_expiry
+from .schema import Result, document_reasons, out_expiry
 
 log = logging.getLogger(__name__)
 
@@ -40,10 +40,11 @@ def rows_for(result: Result, document: str, verified_by: str, created: datetime)
     if not any(p.vaccinations for p in d.pets):  # nothing requested: no mapping, list the printed rows
         return _printed_rows_for(result, base)
     rows = []
+    doubts = document_reasons(result.meta, missed_rows=False)  # a pet left out, ...: no row of this document is verified
     for p in d.pets:
         for v in p.vaccinations:
             matched = bool(v.matchedComponents)
-            ok = matched and not v.needsHumanReview
+            ok = matched and not v.needsHumanReview and not doubts
             notes = []
             if matched:
                 notes += [f"printed as '{v.vaccine_name}'", f"given {v.dateAdministered or 'n/a'}"]
@@ -55,8 +56,9 @@ def rows_for(result: Result, document: str, verified_by: str, created: datetime)
                 notes.append("not on document")
             rows.append({**base, "PetName": p.name, "Immunization_Type_Name": v.name,
                          "Expiration_date": datetime.fromisoformat(out_expiry(v.expirationDate)) if v.expirationDate else None,
-                         "status": "Verified" if ok else ("Needs review" if matched else "Not found"),
-                         "is_verified_by_ai": ok, "Results - Comment": "; ".join(notes + v.reviewReasons)})
+                         "status": "Verified" if ok else ("Needs review" if matched or v.needsHumanReview else "Not found"),
+                         "is_verified_by_ai": ok,
+                         "Results - Comment": "; ".join(notes + v.reviewReasons + [f"document: {r}" for r in doubts])})
     return rows
 
 

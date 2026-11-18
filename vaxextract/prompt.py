@@ -4,7 +4,7 @@ Return ONE JSON object and nothing else:
 {
  "document_type": "vaccine_record"|"other",
  "pets": [{"name": str|null, "species": str|null, "breed": str|null, "sex": str|null, "weight": str|null, "color": str|null, "microchipNumber": str|null,
-   "events": [{"raw_name": str, "kind": "vaccine"|"diagnostic"|"other", "given_date": str|null, "due_date": str|null, "interval_text": str|null, "duration_months": int|null,
+   "events": [{"raw_name": str, "kind": "vaccine"|"diagnostic"|"other", "given_date": str|null, "due_date": str|null, "interval_text": str|null, "duration_months": int|null, "covers": [{"disease": str, "shown_by": str|null}],
      "matches": [{"name": str, "shown_by": str|null, "partial": bool, "duration_months": int|null}]}]}],
  "owner": {"name": str|null, "address": str|null, "phone": str|null, "email": str|null},
  "clinic": {"name": str|null, "address": str|null, "phone": str|null, "email": str|null, "website": str|null},
@@ -24,6 +24,7 @@ Rules:
  - NEVER use as dates: the lot or product expiry column of a table that prints its own due dates, birth dates, ages, appointment dates, tag/serial/microchip/licence numbers, the print date of a document for reminder-only items.
 5. interval_text: the words of raw_name that print the item's validity interval, copied exactly ('3 Yr', 'annual', '12 mo'), else null. A dose number, product code or series number is not an interval ('DA2PPvL-1', 'Lepto #1', 'Booster 2'). duration_months: that interval in months ('3 Yr' -> 36, 'annual' -> 12), null when interval_text is null. Never infer it from typical schedules. When a combination name prints different intervals for its parts ('DA2PP 3yr + Lepto 1yr'), use the SHORTEST: the item is only current until its first part runs out.
 6. matches (vaccines only): every REQUESTED VACCINE NAME that this item protects against. Copy each name exactly as listed; never add a name that is not in the list.
+ - covers (vaccines only, when the requested names are listed with the diseases they stand for): every disease of those definitions that this item itself contains: disease = its name copied exactly as listed; shown_by = the letters or words of raw_name that show it, copied exactly as printed (a letter of an abbreviation, a disease word). Go through the name letter by letter and part by part. Another vaccine the name only says it was given with ('Lepto (with DHPP)', 'Bordetella with core vaccines') is not contained in the item; nor is a disease after 'no' / 'without'. [] when none, or when no definitions are listed.
  - Each requested name may be listed with the diseases it stands for; use those definitions. Otherwise work them out: expand abbreviations letter by letter or part by part (each letter or part of a combination abbreviation is one disease), and treat names joined by '/' as alternatives (e.g. one per species).
  - Then judge which diseases the item protects against from its printed name, product or abbreviation, tolerating OCR misspellings, and using the pet's species where a name depends on it.
  - The item matches a requested name if its printed name shows at least one of that name's diseases. A combination item matches every requested name it covers; it fully matches (partial = false) a requested name whose every disease it shows (DHLPP fully matches DAP).

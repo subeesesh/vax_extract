@@ -795,3 +795,213 @@ def test_same_day_parts_with_different_intervals_stay_apart():
                  m=[{"name": "DHLPP / FVRCP", "partial": True, "duration_months": 12},
                     {"name": "Leptospirosis", "duration_months": 12}], dur=12, iv="1 year")])
     assert v["DHLPP / FVRCP"].expirationDate == "2027-06-23"
+
+
+# ---------------- loopholes closed 2026-11-11 ----------------
+def test_date_or_name_not_printed_on_the_document_goes_to_review():
+    # Holly: the model copied the due year wrong (2029 for a printed 2027)
+    text = "Rabies | 01/05/2026 | 01/05/2027"
+    pet, _ = run([ev("Rabies", "01/05/2026", "01/05/2029", m=["Rabies"])], ["Rabies"], text)
+    v = pet.vaccinations[0]
+    assert v.needsHumanReview and "date '01/05/2029' is not printed on the document" in v.reviewReasons
+    # the same day printed in another format, or split over cells, is printed
+    for printed in ("Rabies | Jan 5, 2026 | 01-05-27", "Rabies | 01/05/ | 2026 | 01/05/2027",
+                    "Rabies | 01/05/2026 | Crystal | 01/05/\nLauderdale, VMD | 2027"):  # Zelly: the year wraps
+        pet, _ = run([ev("Rabies", "01/05/2026", "01/05/2027", m=["Rabies"])], ["Rabies"], printed)
+        assert not pet.vaccinations[0].needsHumanReview, printed
+    pet, _ = run([ev("Rabies Canine 3 Year", "01/05/2026", "01/05/2027", m=["Rabies"])], ["Rabies"], text)
+    assert "name 'Rabies Canine 3 Year' is not printed on the document" in pet.vaccinations[0].reviewReasons
+
+
+def test_declined_part_keeps_the_rest_of_the_row():
+    lepto = {"name": "Leptospirosis", "shown_by": "Lepto"}
+    dap = {"name": "DAP", "shown_by": "DA2PP"}
+    pet, _ = run([ev("DA2PP 3yr (Lepto declined)", "01/05/2026", "01/05/2029", m=[dap, lepto])], ["DAP", "Leptospirosis"])
+    by = {v.name: v for v in pet.vaccinations}
+    assert (by["DAP"].expirationDate, by["DAP"].needsHumanReview) == ("2029-01-05", False)
+    assert by["Leptospirosis"].matchedComponents == []  # the declined part matches nothing
+    pet, _ = run([ev("DA2PP - Lepto declined", "01/05/2026", "01/05/2029", m=[dap, lepto])], ["DAP", "Leptospirosis"])
+    assert [bool(v.matchedComponents) for v in pet.vaccinations] == [True, False]
+    for whole in ("Bordetella - declined", "Bordetella (declined by owner)", "Lepto declined", "REFUSED: Lepto 4"):
+        pet, _ = run([ev(whole, "01/05/2026", m=["Bordetella", "Leptospirosis"])], ["Bordetella", "Leptospirosis"])
+        assert not pet.events, whole
+
+
+def test_possible_missed_row_flags_the_requested_name():
+    text = "02-19-26 JJ Bordetella - with other vaccines\n02-11-25 WC Rabies 3 year"
+    raw = RawExtraction.model_validate({"pets": [{"name": "X", "events": [
+        ev("Bordetella - with other vaccines", "02-19-26", m=["Bordetella"])]}]})
+    data, reasons = build_data(raw, text, TODAY, ["Bordetella", "Rabies"])
+    bord, rab = data.pets[0].vaccinations
+    assert not any("possible missed row" in r for r in bord.reviewReasons)
+    assert rab.needsHumanReview and rab.reviewReasons == ["possible missed row: 02-11-25 WC Rabies 3 year"]
+    from vaxextract.schema import Meta
+    out = Result(data=data, meta=Meta(needsHumanReview=True, reviewReasons=reasons)).to_output()
+    assert out["pets"][0]["vaccinations"][1] == {"name": "Rabies", "dateAdministered": None, "expirationDate": None,
+                                                 "needsHumanReview": True, "matchedComponents": []}
+    assert out["needsHumanReview"] and out["reviewReasons"][0].startswith("possible missed events (1)")
+    # a declined line is not a dropped row
+    _, ok = run([], ["Canine Influenza"], "6/19/2025 | DECLINED: 1st Canine influenza H3N2/H3N8")
+    assert not any("possible missed" in r for r in ok)
+
+
+def test_document_level_doubts_reach_the_payload():
+    from vaxextract.schema import Meta
+    raw = RawExtraction.model_validate({"document_type": "other", "pets": [{"name": "X", "events": [
+        ev("Rabies", None, "01/05/2027", m=["Rabies"])]}]})
+    data, reasons = build_data(raw, "", TODAY, ["Rabies"])
+    out = Result(data=data, meta=Meta(needsHumanReview=True, reviewReasons=reasons)).to_output()
+    assert (out["needsHumanReview"], out["reviewReasons"]) == (True, ["not a vaccine record"])
+    pet, reasons = run([ev("Rabies", "01/05/2026", "01/05/2027", m=["Rabies"])], ["Rabies"])
+    assert "needsHumanReview" not in Result(data=Data_(pet), meta=Meta(reviewReasons=reasons)).to_output()
+
+
+def Data_(pet):
+    from vaxextract.schema import Data
+    return Data(pets=[pet])
+
+
+# ---------------- Parvo inside a combination row; expired parts (2026-11-11) ----------------
+EXP5 = {"DHLPP / FVRCP": [{"label": "DHLPP", "species": "canine", "diseases": ["Distemper", "Hepatitis", "Leptospirosis",
+                                                                             "Parainfluenza", "Parvovirus"]},
+                          {"label": "FVRCP", "species": "feline", "diseases": ["Calicivirus", "Panleukopenia"]}],
+        "Parvo": [{"label": "Parvo", "species": "canine", "diseases": ["Canine Parvovirus"]}],
+        "Rabies": [{"label": "Rabies", "species": None, "diseases": ["Rabies"]}]}
+T5 = ["Rabies", "DHLPP / FVRCP", "Parvo"]
+ALL5 = ["Distemper", "Hepatitis", "Leptospirosis", "Parainfluenza", "Parvovirus"]
+
+
+def run5(events):
+    raw = RawExtraction.model_validate({"pets": [{"name": "X", "species": "Canine", "events": events}]})
+    data, _ = build_data(raw, "", TODAY, T5, EXP5)
+    return {v.name: v for v in data.pets[0].vaccinations}
+
+
+def cov(quote, diseases=ALL5):
+    return [{"disease": d, "shown_by": quote} for d in diseases]
+
+
+def test_combination_row_also_counts_for_the_single_disease_inside_it():
+    # Dixie: the model matched 'DA2PPL' to DHLPP only; the diseases it lists for the row give the requested Parvo
+    row = ev("DA2PPL", "06-30-26", "06-30-27", m=["DHLPP / FVRCP"])
+    v = run5([{**row, "covers": cov("DA2PPL")}])
+    assert (v["Parvo"].expirationDate, v["Parvo"].partialMatch, v["Parvo"].needsHumanReview) == ("2027-06-30", False, False)
+    assert v["DHLPP / FVRCP"].expirationDate == "2027-06-30"
+    assert run5([row])["Parvo"].matchedComponents == []  # no diseases listed: nothing is added
+    assert run5([{**row, "covers": ALL5}])["Parvo"].matchedComponents == []  # nor without a quote from the name
+    # a row the model matched to nothing: every name comes from the diseases; without Lepto the combination is partial
+    v = run5([{**ev("DA2PP 3 year", "01-25-26", "01-25-29"), "covers": cov("DA2PP", [d for d in ALL5 if d != "Leptospirosis"])}])
+    assert (v["DHLPP / FVRCP"].partialMatch, v["Parvo"].partialMatch) == (True, False)
+    assert v["Rabies"].matchedComponents == []
+
+
+def test_vaccine_only_given_with_another_is_not_that_vaccine():
+    # Cooper: 'Lepto with Core Vaccines (annual)' is the Lepto; Zelda: 'Lepto Annual (with DHPP)'
+    for name, quote in (("Lepto with Core Vaccines (annual)", "Core Vaccines"), ("Lepto Annual (with DHPP)", "DHPP")):
+        row = ev(name, "04-08-26", "04-08-27", m=[{"name": "DHLPP / FVRCP", "partial": True, "shown_by": "Lepto"}])
+        v = run5([{**row, "covers": cov("Lepto", ["Leptospirosis"]) + cov(quote, ["Parvovirus", "Distemper"])}])
+        assert v["Parvo"].matchedComponents == [], name
+    # Murphy: the model matched 'Bordetella/Parainfluenza Vacc' to another name; its Parainfluenza adds no combination
+    raw = RawExtraction.model_validate({"pets": [{"name": "X", "species": "Canine", "events": [
+        {**ev("Bordetella/Parainfluenza Vacc", "01-06-26", "07-07-26", m=["Rabies"]), "covers": cov("Parainfluenza", ["Parainfluenza"])}]}]})
+    data, _ = build_data(raw, "", TODAY, T5, EXP5)
+    assert {v.name: bool(v.matchedComponents) for v in data.pets[0].vaccinations}["DHLPP / FVRCP"] is False
+
+
+def test_added_name_takes_the_interval_of_its_part_in_a_name_printing_two():
+    # Rosie: 'DA2P-Pv 3yr 4L 1yr' with no due date: the added Parvo is shown by 'DA2P-Pv', printed before '3yr'
+    v = run5([{**ev("DA2P-Pv 3yr 4L 1yr Vaccine", "01-21-26", dur=12),
+               "covers": cov("DA2P-Pv", [d for d in ALL5 if d != "Leptospirosis"]) + cov("4L", ["Leptospirosis"])}])
+    assert v["DHLPP / FVRCP"].expirationDate == "2027-01-21"  # the combination: its first part to run out
+    assert (v["Parvo"].expirationDate, v["Parvo"].needsHumanReview) == ("2029-01-21", False)
+
+
+def test_reminder_only_list_takes_the_first_expiring_part():
+    # Gus / Moe: every reminder has run out and no dose dates are printed
+    v = run5([{**ev("DHPP 1yr Vaccine", None, "06-30-26", m=[{"name": "DHLPP / FVRCP", "partial": True}, "Parvo"])},
+              {**ev("Lepto Annual Vaccination", None, "08-11-26", m=[{"name": "DHLPP / FVRCP", "partial": True}])}])
+    assert v["DHLPP / FVRCP"].expirationDate == "2026-06-30"
+    assert v["Parvo"].expirationDate == "2026-06-30"
+
+
+def test_expired_whole_combination_counts_when_only_a_part_is_valid():
+    # Alfie: 'DAPP + LEPTO 2 of 2' given 05-18-26 with its reminder 'DAPP 1 year' 06-15-26; 'LEPTO 1 Year' due 05-18-27
+    v = run5([ev("DAPP + LEPTO 2 of 2", "05-18-26", m=["DHLPP / FVRCP", "Parvo"]),
+              ev("DAPP 1 year", None, "06-15-26", m=[{"name": "DHLPP / FVRCP", "partial": True}, "Parvo"]),
+              ev("LEPTO 1 Year", None, "05-18-27", m=[{"name": "DHLPP / FVRCP", "partial": True}])])
+    d = v["DHLPP / FVRCP"]
+    assert d.expirationDate == "2026-06-15" and d.needsHumanReview
+    assert any(r.startswith("part expired") for r in d.reviewReasons)
+
+
+def test_same_day_rows_stay_apart_when_one_prints_a_due_date_and_the_other_an_interval():
+    # Cooper: 'DA2PPV+ Rabies' due 4/7/2029 and 'Lepto with Core Vaccines (annual)', both given 4/8/2026
+    v = run5([ev("DA2PPV+ Rabies, #2617161370", "4/8/2026", "4/7/2029", m=["Rabies", "DHLPP / FVRCP", "Parvo"]),
+              ev("Lepto with Core Vaccines (annual)", "4/8/2026", dur=12, iv="annual",
+                 m=[{"name": "DHLPP / FVRCP", "partial": True, "shown_by": "Lepto"}])])
+    assert v["DHLPP / FVRCP"].expirationDate == "2027-04-08"  # the Lepto part runs out first
+    assert (v["Parvo"].expirationDate, v["Rabies"].expirationDate) == ("2029-04-07", "2029-04-07")
+
+
+# ---------------- the user's notes on the 12 Nov sheet ----------------
+def test_parvo_inside_a_combination_takes_the_interval_printed_with_its_part():
+    # Rosie: 'DA2P-Pv 3yr 4L 1yr' -> Parvo is in the 3-year part; Kairo: 'Da2pp (3 year) + Lepto (1 year)'
+    v = run5([ev("DA2P-Pv 3yr 4L 1yr Vaccine", "1/21/2026", dur=36, iv="3yr", m=[
+        {"name": "DHLPP / FVRCP", "shown_by": "DA2P-Pv 4L", "duration_months": 36},
+        {"name": "Parvo", "shown_by": "Pv", "duration_months": 36}])])
+    assert (v["DHLPP / FVRCP"].expirationDate, v["Parvo"].expirationDate) == ("2027-01-21", "2029-01-21")
+    v = run5([ev("Recombitek Da2pp (3 year) + Lepto 1 | (1 year)", "2025-May-29", dur=12, iv="1 year", m=[
+        {"name": "DHLPP / FVRCP", "shown_by": "Da2pp", "duration_months": 12},
+        {"name": "Parvo", "shown_by": "Da2pp", "duration_months": 12}])])  # the model's 12 is the Lepto's
+    assert v["Parvo"].expirationDate == "2028-05-29"
+
+
+def test_partial_match_to_a_single_disease_name_is_no_match():
+    # Murphy: the model matched 'Distemper Adult W/Lepto 3Yr' to Parvo as partial; it prints no Parvo
+    v = run5([ev("Distemper Adult W/Lepto 3Yr", None, "03-03-27", m=[
+        {"name": "DHLPP / FVRCP", "shown_by": "Distemper W/Lepto", "partial": True},
+        {"name": "Parvo", "shown_by": "Distemper", "partial": True}])])
+    assert v["Parvo"].matchedComponents == [] and v["DHLPP / FVRCP"].expirationDate == "2027-03-03"
+
+
+def test_dose_rows_in_a_document_called_other_are_kept_and_flagged():
+    # Kairo: clinical notes with a vaccination table; the model calls the document 'other' on every read
+    raw = RawExtraction.model_validate({"document_type": "other", "pets": [{"name": "Kairo", "species": "Canine", "events": [
+        ev("Recombitek Lepto 4 (1year)", "2026-May-19", dur=12, iv="1year",
+           m=[{"name": "DHLPP / FVRCP", "shown_by": "Lepto", "partial": True, "duration_months": 12}])]}]})
+    data, reasons = build_data(raw, "", TODAY, T5, EXP5)
+    v = data.pets[0].vaccinations[1]
+    assert v.expirationDate == "2027-05-19" and v.needsHumanReview
+    assert "not a vaccine record" not in reasons and any("not a vaccine certificate" in r for r in reasons)
+
+
+def test_date_printed_once_above_several_reminder_lines_is_carried_down():
+    # Rocky ('No Expiry date.webp'): '11/28/2026 DAPPv 3 year' and below it 'Rabies Vaccine 3 yr.' with no date
+    text = "Reminder\n11/06/2026 Wellness Exam\n11/28/2026 DAPPv 3 year\nRabies Vaccine 3 yr.\n08/07/2027 Bordetella, Oral\nCanine Influenza Bivalent, Annual"
+    pet, _ = run([ev("DAPPv 3 year", None, "11/28/2026", m=[]), ev("Rabies Vaccine 3 yr.", m=["Rabies"]),
+                  ev("Bordetella, Oral", None, "08/07/2027", m=["Bordetella"]),
+                  ev("Canine Influenza Bivalent, Annual", m=["Canine Influenza"])], ["Rabies", "Bordetella", "Canine Influenza"], text)
+    v = {x.name: x for x in pet.vaccinations}
+    assert (v["Rabies"].expirationDate, v["Rabies"].needsHumanReview) == ("2026-11-28", False)
+    assert v["Canine Influenza"].expirationDate == "2027-08-07"
+    # a line that is not under a dated line of the list keeps no date
+    pet, _ = run([ev("Rabies Vaccine 3 yr.", m=["Rabies"])], ["Rabies"], "Rabies Vaccine 3 yr.\n11/28/2026 DAPPv 3 year")
+    assert pet.vaccinations[0].expirationDate is None
+
+
+def test_name_wrapped_over_two_table_lines_is_one_dose():
+    # Indiana: 'Canine Rabies 3 Year Elanco' on one line, 'Rabvac3 | 06/18/2025' on the next; an older
+    # 'Canine Rabies 3 Year | 05/05/2022' must not set the expiry
+    text = ("Vaccine Name | Administered Date | Administered By\nCanine Rabies 3 Year Elanco | John Mozier Jr. DVM / Ash\n"
+            "Rabvac3 | 06/18/2025 | Grove Veterinary Clinic\nCanine Rabies 3 Year | 05/05/2022 | John Mozier Jr. DVM / Ash")
+    rab = {"name": "Rabies", "shown_by": "Rabies", "duration_months": 36}
+    pet, _ = run([ev("Canine Rabies 3 Year Elanco", dur=36, iv="3 Year", m=[rab]),
+                  ev("Rabvac3", "06/18/2025", m=[{"name": "Rabies", "shown_by": "Rabvac3"}]),
+                  ev("Canine Rabies 3 Year", "05/05/2022", dur=36, iv="3 Year", m=[rab])], ["Rabies"], text)
+    v = pet.vaccinations[0]
+    assert (v.dateAdministered, v.expirationDate, v.needsHumanReview) == ("2025-06-18", "2028-06-18", False)
+    assert "Canine Rabies 3 Year Elanco Rabvac3" in v.vaccine_name
+    # Blue: an undated row above another item's dated row is its own row ('K9 Influenza H3N8 | Review')
+    pet, _ = run([ev("K9 Influenza H3N8", m=["Canine Influenza"]), ev("K9 Heartworm Test", None, "2/19/2027", kind="diagnostic")],
+                 ["Canine Influenza"], "K9 Influenza H3N8 | Review\nK9 Heartworm Test | 2/19/2027")
+    assert [c.extractedName for c in pet.vaccinations[0].matchedComponents] == ["K9 Influenza H3N8"]

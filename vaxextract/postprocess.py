@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from typing import Optional
 
 from . import dates as D
-from .schema import (Data, DiagnosticTest, MatchedComponent, Pet, RawExtraction, RawPet, Vaccination,
+from .schema import (Data, DiagnosticTest, MatchedComponent, Pet, RawExtraction, RawMatch, RawPet, Vaccination,
                      VaccinationEvent)
 
 MAX_INTERVAL_DAYS = 366 * 6
@@ -92,6 +92,23 @@ def _llm_months(e, name: str, value: Optional[int]) -> Optional[int]:
 _UNIT = re.compile(r"(annual|yearly|years?|yrs?|months?|mos?|weeks?|wks?)\b", re.I)  # time units, as in _INTERVAL
 
 
+def _part_months(name: str, quote: Optional[str]) -> Optional[int]:
+    """In a name printing an interval per part ('Da2pp (3 year) + Lepto (1 year)', 'DA2P-Pv 3yr 4L 1yr'): the
+    interval of the part the quote shows - the first one printed after it, or the last one before it when the name
+    leads with an interval ('3yr DA2PP 1yr Lepto'). None when the name prints one interval or the quote is not in it."""
+    ivs = [(m.start(), int(m.group(1)) * 12 if m.group(2) else int(m.group(1))) for m in _INTERVAL.finditer(name)]
+    ivs = [(p, mo) for p, mo in ivs if _months(mo)]
+    words = (quote or "").split()
+    if len({mo for _, mo in ivs}) < 2 or not words or _INTERVAL.search(quote):
+        return None  # one interval, or a quote that spans the intervals itself: it does not single out a part
+    pos = name.lower().find(words[0].strip(",;&+").lower())
+    if pos < 0:
+        return None
+    if _INTERVAL.match(name.lstrip(" (["), 0):
+        return next((mo for p, mo in reversed(ivs) if p < pos), None)
+    return next((mo for p, mo in ivs if p > pos), None)
+
+
 def _item_months(name: str, llm_months: Optional[int]) -> Optional[int]:
     """The validity interval of a whole printed item (no requested name to split it by): the interval printed in its
     name wins over the model's (which it sometimes leaves out); a combination printing different intervals for its
@@ -146,8 +163,10 @@ def _shown(name: str, quote: Optional[str]) -> bool:
 def _abbreviation(name: str, i: int) -> bool:
     """The word around name[i] reads as an abbreviation: two or more capitals ('DHLPP', 'DAPPv', 'DA2PP'), or all
     lower case with at most one vowel ('dhlpp', 'da2pp') - not an ordinary word ('Annual')."""
-    word = re.findall(r"\w+", name[:i][::-1][:40])  # characters of the word before i, reversed
-    word = (word[0][::-1] if word and name[:i] and name[i - 1].isalnum() else "") + re.match(r"\w*", name[i:]).group()
+    # the word around i; parts joined by a hyphen are one word ('Pv' of 'DA2P-Pv')
+    word = re.findall(r"[\w\-]+", name[:i][::-1][:40])  # characters of the word before i, reversed
+    word = ((word[0][::-1] if word and name[:i] and (name[i - 1].isalnum() or name[i - 1] == "-") else "")
+            + re.match(r"[\w\-]*", name[i:]).group())
     if _INTERVAL.fullmatch(word):  # '3YR' is an interval, not an abbreviation
         return False
     if any(c.isdigit() for c in word) and any(c.isalpha() for c in word):  # 'Da2pl', 'DA2PP', 'cpv2'
@@ -172,6 +191,54 @@ def _due_list(rp: RawPet, order: str, today: date) -> bool:
 
 # a row whose name says the dose was not given ('DECLINED: 1st Canine influenza'): status words, not vaccine names
 _NOT_GIVEN = re.compile(r"\b(declined|refused|not given)\b", re.I)
+_SEGMENT = re.compile(r"(\([^()]*\)|\[[^\[\]]*\]|[,;+&]|\s-\s)")
+
+
+def _given_part(name: str) -> Optional[str]:
+    """The part of a row's name that was administered. None when the status applies to the whole row ('DECLINED: 1st
+    Canine influenza', 'Bordetella - declined', 'Lepto declined'). A status that follows its own subject inside one
+    segment of the name (a bracket, or a part set off by , ; + & or ' - ') covers that segment only: 'DA2PP 3yr
+    (Lepto declined)' was given, without the Lepto - the rest of the name still counts."""
+    if not _NOT_GIVEN.search(name):
+        return name
+    live = []
+    for seg in _SEGMENT.split(name):
+        if not seg or _SEGMENT.fullmatch(seg) and not seg.startswith(("(", "[")):
+            continue  # a separator
+        m = _NOT_GIVEN.search(seg)
+        if m is None:
+            live.append(seg.strip())
+        elif not any(c.isalpha() for c in seg[:m.start()]):
+            return None  # the status names nothing of its own: it is the row's
+    live = [s for s in live if any(c.isalpha() for c in s)]
+    return " ".join(live) or None
+
+
+class _Page:
+    """What the document prints, to check the model's copies against: it is told to copy names and dates exactly,
+    and a date or name that is nowhere in the OCR text was misread, computed or made up (Holly: due year 2027 for a
+    printed 2029). Spacing and cell breaks are ignored; a date also counts when the same day is printed in another
+    format, or when its year wraps onto the next line of a narrow column ('04-10-' above '2029')."""
+
+    def __init__(self, text: str, order: str):
+        self.lines = [re.sub(r"[\s|]+", "", ln).lower() for ln in text.splitlines() if ln.strip()]
+        self.flat = "".join(self.lines)
+        self.alnum = re.sub(r"[\W_]+", "", text).lower()
+        self.dates = set(D.dates_in_text(text, order))
+
+    def has_date(self, s: str, d: date) -> bool:
+        flat = re.sub(r"[\s|]+", "", s).lower()
+        if flat in self.flat or d in self.dates:
+            return True
+        m = re.fullmatch(r"(.*\d\D+)(\d{4}|\d{2})", flat)  # day and month, then the year
+        if not m:
+            return False
+        year = re.compile(rf"(?<!\d){m.group(2)}(?!\d)")
+        return any(m.group(1) in ln and any(year.search(nxt) for nxt in self.lines[i + 1:i + 3])
+                   for i, ln in enumerate(self.lines))
+
+    def has_name(self, name: str) -> bool:
+        return all(w in self.alnum for w in re.findall(r"[a-z0-9]+", name.lower()))
 
 
 def _words(disease: str) -> frozenset:
@@ -201,6 +268,22 @@ def _diseases(expansion: dict, target: str, species: set) -> list[list[str]]:
     return [d for d in out if d]
 
 
+_WITH = re.compile(r"\b(?:with\b|w/)", re.I)
+
+
+def _covered(covers: list[str], expansion: dict, targets: list[str], species: set) -> dict:
+    """Requested names whose diseases the item covers -> partial? From the diseases the model listed for the item
+    (`covers`) and the name definitions: one judgement per printed line serves every requested name, so a 'DA2PPL'
+    line matched to DHLPP is not left out of the requested Parvo. Partial unless one alternative is covered whole."""
+    out = {}
+    for t in targets:
+        hits = [sum(any(_same_disease(d, c) for c in covers) for d in alt) == len(alt)
+                for alt in _diseases(expansion, t, species) if any(_same_disease(d, c) for d in alt for c in covers)]
+        if hits:
+            out[t] = not any(hits)
+    return out
+
+
 def _own_words(target: str) -> set:
     """The words of a requested combination's name that name it alone ('dhlpp', 'fvrcp' of 'DHLPP / FVRCP')."""
     return {w.lower() for w in re.findall(r"[A-Za-z0-9]+", target) if len(w) >= 4}
@@ -223,23 +306,94 @@ def _parts_of(expansion: dict, targets: list[str], species: set) -> dict:
     return out
 
 
+def _join_wrapped_names(events: list, lines: list[str], order: str) -> list:
+    """A name wrapped over two table lines is sometimes returned as two items: the first line's words with no date
+    ('Canine Rabies 3 Year Elanco') and the second line's with the row's date ('Rabvac3 | 06/18/2025'). The dated
+    one then prints no interval, and an older dose would set the expiry. When an undated item is the first cell of
+    an undated line and the item of the very next line carries the date, they are one item: the full name, the
+    date, and the interval printed in either half."""
+    cells = [ln.split(" | ")[0].strip().lower() for ln in lines]
+    norm = lambda e: re.sub(r"\s+", " ", e.raw_name or "").strip()  # noqa: E731
+    out, gone = list(events), set()
+    for a in events:
+        if a.given_date or a.due_date or not norm(a):
+            continue
+        for i in range(len(cells) - 1):
+            if cells[i] != norm(a).lower() or D.dates_in_text(lines[i], order) or not D.dates_in_text(lines[i + 1], order):
+                continue
+            b = next((b for b in out if b is not a and id(b) not in gone and (b.given_date or b.due_date)
+                      and norm(b).lower() == cells[i + 1]), None)
+            names_a, names_b = {m.name for m in a.matches}, {m.name for m in b.matches} if b else set()
+            if b is None or not names_a & names_b:
+                continue  # no dated item on the next line, or the model did not match the two to the same name
+            out[out.index(b)] = b.model_copy(update={
+                "raw_name": f"{norm(a)} {norm(b)}", "interval_text": b.interval_text or a.interval_text,
+                "duration_months": b.duration_months or a.duration_months,
+                "matches": [m.model_copy(update={"duration_months": m.duration_months or next(
+                    (x.duration_months for x in a.matches if x.name == m.name), None)}) for m in b.matches]
+                + [m for m in a.matches if m.name not in names_b],
+                "covers": b.covers + a.covers})
+            gone.add(id(a))
+            break
+    return [e for e in out if id(e) not in gone]
+
+
+def _carried_date(e, events: list, lines: list[str], order: str) -> tuple:
+    """A reminder list prints one date in front of the first of several lines ('11/28/2026 DAPPv 3 year' and, on
+    the next line, 'Rabies Vaccine 3 yr.'): the date is every following line's until the next date. When the model
+    left such a line without dates, it takes the date of the line above it, in the role (given / due) the model
+    gave it there. -> (given_date, due_date) strings, (None, None) when nothing is carried."""
+    name = re.sub(r"\s+", " ", e.raw_name or "").strip().lower()
+    at = next((i for i, ln in enumerate(lines) if ln.strip().lower() == name), None)
+    if not name or at is None:
+        return None, None
+    for j in range(at - 1, max(at - 5, -1), -1):
+        m = re.match(r"\s*(\S+)\s+(\S.*)$", lines[j])
+        lead = D.parse_date(m.group(1), order) if m else None
+        if lead is None:
+            if D.dates_in_text(lines[j], order):
+                break  # a dated line of another shape: not this kind of list
+            continue  # another undated line of the same block
+        rest = m.group(2).lower()
+        for o in events:  # the event the model made of the dated line tells whether the date is given or due
+            oname = re.sub(r"\s+", " ", o.raw_name or "").strip().lower()
+            if not oname or oname not in rest:
+                continue
+            if D.parse_date(o.due_date, order) == lead:
+                return None, m.group(1)
+            if D.parse_date(o.given_date, order) == lead:
+                return m.group(1), None
+        break
+    return None, None
+
+
 def _build_pet(rp: RawPet, order: str, today: date, targets: list[str], lines: list[str], seen: set,
-               expansion: Optional[dict] = None):
+               expansion: Optional[dict] = None, page: Optional[_Page] = None):
     canon = {t.strip().lower(): t for t in targets}
-    parts_of = _parts_of(expansion or {}, targets, _species(rp.species))
+    species = _species(rp.species)
+    parts_of = _parts_of(expansion or {}, targets, species)
     evs: list[_Ev] = []
     diags: dict = {}
     due_list = _due_list(rp, order, today)
+    rp = rp.model_copy(update={"events": _join_wrapped_names(rp.events, lines, order)})
     for e in rp.events:
         name = re.sub(r"\s+", " ", e.raw_name or "").strip()  # a name wrapped over two lines is one name
         kind = (e.kind or "vaccine").strip().lower()
-        if not name or kind == "other" or _NOT_GIVEN.search(name):
+        live = _given_part(name) if name else None  # the name without a part marked declined / not given
+        if not live or kind == "other":
             continue
         given_s, due_s = e.given_date, e.due_date
+        if not (given_s or "").strip() and not (due_s or "").strip():
+            given_s, due_s = _carried_date(e, rp.events, lines, order)
         if given_s and not due_s and D.MONTH_ONLY.fullmatch(given_s.strip()):
             given_s, due_s = None, given_s  # a dose is dated to the day: a month-only date ('11-24') is a reminder
         g, r1 = _pdate(given_s, order)
         d, r2 = _pdate(due_s, order)
+        if page:
+            r2 = r2 + [f"date '{s.strip()}' is not printed on the document"
+                       for s, v in ((given_s, g), (due_s, d)) if v and not page.has_date(s, v)]
+            if not page.has_name(name):
+                r2 = r2 + [f"name '{name}' is not printed on the document"]
         if d and g and due_s and D.MONTH_ONLY.fullmatch(due_s.strip()):
             d = D.with_day(d, g.day)  # a month-only due date ('03/2027') takes the dose's day; with no dose, the 1st
         reasons = r1 + r2
@@ -276,21 +430,38 @@ def _build_pet(rp: RawPet, order: str, today: date, targets: list[str], lines: l
             continue
         matches, unknown = {}, []
         for m in e.matches:
-            if not _shown(name, m.shown_by):  # nothing printed in the name shows that disease: not a match
+            if not _shown(live, m.shown_by):  # nothing printed in the name shows that disease: not a match
                 continue
             t = canon.get((m.name or "").strip().lower())
             if t is None:
                 if m.name:
                     unknown.append(m.name)
             elif t not in matches:
+                alts = _diseases(expansion or {}, t, species)
+                if m.partial and alts and all(len(a) == 1 for a in alts):
+                    continue  # one disease can't be covered in part: 'Distemper Adult W/Lepto' is no Parvo
                 matches[t] = m
+        # requested names the model left out of `matches` although it lists their disease in `covers`. A disease
+        # counts only when its quote is printed in the name, before any 'with' ('Lepto (with DHPP)' is the Lepto).
+        # They are added where the model's own matches leave a gap: a row it matched to nothing, or a single name
+        # wholly inside a combination it did match ('DA2PPL' matched to DHLPP: also the requested Parvo)
+        own = _WITH.split(live, maxsplit=1)[0]
+        quoted = {c.disease: c.shown_by for c in e.covers if c.disease and _shown(own, c.shown_by)}
+        shown = list(quoted)
+        added, by_model = set(), set(matches)
+        for t, partial in _covered(shown, expansion or {}, targets, species).items():
+            if t in matches:
+                continue
+            if not by_model or (not partial and any(a in by_model for a in parts_of.get(t, []))):
+                matches[t] = RawMatch(name=t, partial=partial)
+                added.add(t)
         for b, m in list(matches.items()):  # a Lepto row is also a part of the requested DHLPP
             for a in parts_of.get(b, []):
                 if a not in matches:
                     matches[a] = m.model_copy(update={"partial": True})
         # a row printing the requested combination's own name ('DHLPP Vaccination' for 'DHLPP / FVRCP') is the whole
         # combination: it also covers the requested Leptospirosis. The model's partial=False is not enough ('DHPP')
-        printed = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", name)}
+        printed = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", live)}
         for b, owners in parts_of.items():
             a = next((a for a in owners if a in matches and printed & _own_words(a)), None)
             if a and b not in matches:
@@ -298,10 +469,10 @@ def _build_pet(rp: RawPet, order: str, today: date, targets: list[str], lines: l
         if unknown:
             reasons.append("matched names not in the request: " + ", ".join(unknown))
         if not matches:
-            evs.append(_Ev(name, None, False, g, d, evidence, _item_months(name, _llm_months(e, name, e.duration_months)),
+            evs.append(_Ev(name, None, False, g, d, evidence, _item_months(live, _llm_months(e, live, e.duration_months)),
                            "document" if d else None, reasons))
             continue
-        printed_m = _printed_months(name)
+        printed_m = _printed_months(live)
         combos = {a for owners in parts_of.values() for a in owners}
         for t, m in matches.items():
             if t in combos and len(printed_m) > 1 and d is None:
@@ -310,9 +481,20 @@ def _build_pet(rp: RawPet, order: str, today: date, targets: list[str], lines: l
                 # later dose of one part (Lepto 4 the next year) renews only that part
                 for i, mo in enumerate(sorted(printed_m)):
                     evs.append(_Ev(name, t, m.partial, g, d, evidence, mo, None, list(reasons), part=i))
+            elif t in added and len(printed_m) > 1 and d is None:
+                # the name prints an interval per part: an added name takes the interval of the part that shows its
+                # disease ('Pv' of 'DA2P-Pv 3yr 4L 1yr' -> 3yr); when that can't be placed, a person looks
+                quote = next((q for dis, q in quoted.items() for alt in _diseases(expansion or {}, t, species)
+                              if any(_same_disease(dis, x) for x in alt)), None)
+                mo = _part_months(live, quote)
+                evs.append(_Ev(name, t, m.partial, g, d, evidence, mo, None,
+                               reasons + ([] if mo else [f"interval for {t} is not clear in '{name}'"])))
             else:
                 evs.append(_Ev(name, t, m.partial, g, d, evidence,
-                               _llm_months(e, name, m.duration_months) or _llm_months(e, name, e.duration_months)
+                               # in a name printing an interval per part, the one next to the quoted part wins over
+                               # the model's number (Kairo: Parvo inside 'Da2pp (3 year) + Lepto (1 year)' -> 3 years)
+                               (_part_months(live, m.shown_by) if len(printed_m) > 1 else None)
+                               or _llm_months(e, live, m.duration_months) or _llm_months(e, live, e.duration_months)
                                or (_single(printed_m) if len(matches) == 1 else None),
                                "document" if d else None, list(reasons)))
             if g:
@@ -339,6 +521,13 @@ def _join_due_tests(tests: list[DiagnosticTest]) -> list[DiagnosticTest]:
     return out
 
 
+def _ends_elsewhere(a: _Ev, b: _Ev) -> bool:
+    """`a` prints no due date but an interval, and it ends over a month away from the due date `b` prints."""
+    if a.due or not (a.given and a.months and b.due):
+        return False
+    return abs((D.add_months(a.given, a.months) - b.due).days) > 31
+
+
 def _merge_dups(evs: list[_Ev]) -> list[_Ev]:
     """The same dose printed twice (invoice line + certificate row) is one row. Rows of one day that match different
     requested names and print different expiries are different parts ('Bordetella / Parainfluenza' due 2024 and
@@ -352,7 +541,10 @@ def _merge_dups(evs: list[_Ev]) -> list[_Ev]:
         k = out.get(key)
         apart = k is not None and ((e.due and k.due and e.due != k.due) or (
             # no due printed, different intervals: 'DAPP, Triannual, 3 years' and 'Lepto, Annual, 1 year' (2_expiry)
-            not e.due and not k.due and e.months and k.months and e.months != k.months))
+            not e.due and not k.due and e.months and k.months and e.months != k.months) or (
+            # one prints its due date, the other only an interval that ends elsewhere (Cooper: 'DA2PPV+ Rabies' due
+            # 4/7/2029 next to 'Lepto with Core Vaccines (annual)', both given 4/8/2026)
+            _ends_elsewhere(e, k) or _ends_elsewhere(k, e)))
         if apart and _cover(e, evs) != _cover(k, evs):
             key = key + (len(out),)  # another part given the same day
             k = None
@@ -434,11 +626,13 @@ def _current(mine: list[_Ev], today: date, evs: list[_Ev]) -> list[_Ev]:
         # next to the 2025 Lepto); one that had lapsed by then was renewed by it (Sasuke: 2023 DA2PP, then DA2PP+L)
         newest = _latest(mine)
         last = max((e.given for e in newest if e.given), default=None)
-        if last is None:
-            return newest
         parts: dict = defaultdict(list)
         for e in mine:
             parts[_cover(e, evs)].append(e)
+        if last is None:
+            # reminders only, no dose dates: each part's latest reminder is its status, so the first-expiring part
+            # sets the date (Gus: 'DHAPP BOOSTER' due 8/11/2025 next to 'Leptospirosis Annual' due 7/14/2026)
+            return [e for rows in parts.values() for e in _latest(rows)]
         out = list(newest)
         for rows in parts.values():
             out += [e for e in _latest(rows) if e not in out and e.due and e.due > last]
@@ -494,9 +688,12 @@ def _expired_parts(mine: list[_Ev], cur: list[_Ev], evs: list[_Ev], today: date)
                                                       or (x.target == e.target and same & cover(x))) for x in evs)
 
     in_force = {cover(c) for c in cur}
+    whole = any(not c.partial for c in cur)  # a row covering the whole combination is still in force
     out: list[_Ev] = []
     for e in mine:
-        if (e.partial and e.due and e.due < today and not any(e is c for c in cur)
+        # also an expired row of the whole combination when only parts are still valid (Alfie: 'DAPP + LEPTO 2 of 2'
+        # due 06-15-26 next to 'LEPTO 1 Year' due 05-18-27): its other parts have run out
+        if ((e.partial or not whole) and e.due and e.due < today and not any(e is c for c in cur)
                 and not redosed(e) and cover(e) not in in_force):
             out.append(e)
     # the latest dose of each expired part (an older dose of the same part is history)
@@ -604,18 +801,22 @@ def _terms(target: str) -> list[re.Pattern]:
     return [re.compile(r"(?<!\w)" + re.escape(p) + r"(?!\w)", re.I) for p in parts if len(p) >= 3]
 
 
-def _coverage_warnings(text: str, seen: set, order: str, targets: list[str]) -> list[str]:
-    """Dated lines that print a requested name but have no extracted event with that date -> likely a dropped row."""
+def _coverage_warnings(text: str, seen: set, order: str, targets: list[str]) -> tuple[list[str], dict]:
+    """Dated lines that print a requested name but have no extracted event with that date -> likely a dropped row.
+    -> (the lines, {requested name: its first such line}). A line saying the dose was declined is no dropped row."""
     terms = {t: _terms(t) for t in targets}
-    warns = []
+    warns, by_target = [], {}
     for line in text.splitlines():
         hits = [t for t, rxs in terms.items() if any(rx.search(line) for rx in rxs)]
-        if not hits:
+        if not hits or _NOT_GIVEN.search(line):
             continue
         ds = D.dates_in_text(line, order)
-        if ds and any(not any((t, d) in seen for d in ds) for t in hits):
+        gone = [t for t in hits if ds and not any((t, d) in seen for d in ds)]
+        if gone:
             warns.append(line.strip()[:80])
-    return warns
+            for t in gone:
+                by_target.setdefault(t, line.strip()[:80])
+    return warns, by_target
 
 
 def _same(field: str, a: Optional[str], b: Optional[str]) -> bool:
@@ -688,6 +889,8 @@ _NAMED_PET = [re.compile(p) for p in (
 )]
 MISSING_PET = "pet named in the document but not extracted"
 NOT_RECORD = "not a vaccine record"
+UNSURE_RECORD = "read as dose rows inside a document that is not a vaccine certificate"
+MISSED_ROWS = "possible missed events"
 
 
 def _missing_pets(text: str, pets: list[Pet]) -> list[str]:
@@ -715,10 +918,23 @@ def build_data(raw: RawExtraction, text: str, today: Optional[date] = None, targ
     people = {w.lower() for party in (raw.owner, raw.veterinarian) if party and party.name
               for w in re.findall(r"[A-Za-z][A-Za-z'\-]+", party.name) if len(w) > 2}
     other = (raw.document_type or "").strip().lower() == "other"  # a software screen's timestamps are not expiries
+    # ...but clinical notes with a vaccination table are also called 'other' (Kairo): rows that record a dose (a
+    # given date) are kept, and every result of the document goes to a person
+    doses = other and any(e.given_date and (e.kind or "vaccine").strip().lower() == "vaccine" and e.matches
+                          for p in raw.pets for e in p.events)
+    other = other and not doses
     named = [p.model_copy(update={"name": _pet_name(p.name, people), **({"events": []} if other else {})})
              for p in raw.pets]
-    pets = [_build_pet(p, order, today, targets, lines, seen, expansion) for p in _merge_surname_pets(named)]
+    page = _Page(text, order) if text.strip() else None
+    pets = [_build_pet(p, order, today, targets, lines, seen, expansion, page) for p in _merge_surname_pets(named)]
     reasons: list[str] = [NOT_RECORD] if other else []
+    if doses:
+        reasons.append(UNSURE_RECORD)
+        for p in pets:
+            for v in p.vaccinations:
+                if v.matchedComponents:
+                    v.reviewReasons.append(UNSURE_RECORD)
+                    v.needsHumanReview = True
     if not pets:
         reasons.append("no pet found")
     owner = (raw.owner.name or "").strip().lower() if raw.owner else ""
@@ -737,9 +953,14 @@ def build_data(raw: RawExtraction, text: str, today: Optional[date] = None, targ
     gone = _missing_pets(text, pets) if pets else []
     if gone:
         reasons.append(f"{MISSING_PET}: " + ", ".join(gone))
-    missed = _coverage_warnings(text, seen, order, targets)
+    missed, missed_for = _coverage_warnings(text, seen, order, targets)
     if missed:
-        reasons.append(f"possible missed events ({len(missed)}): " + " ; ".join(missed[:3]))
+        reasons.append(f"{MISSED_ROWS} ({len(missed)}): " + " ; ".join(missed[:3]))
+        for p in pets:  # the line names the vaccine, not the pet: every pet's entry for that name is in doubt
+            for v in p.vaccinations:
+                if v.name in missed_for:
+                    v.reviewReasons.append(f"possible missed row: {missed_for[v.name]}")
+                    v.needsHumanReview = True
     data = Data(pets=pets, owner=_not_the_clinic(raw.owner, raw.clinic), clinic=raw.clinic,
                 veterinarian=raw.veterinarian)
     return data, reasons

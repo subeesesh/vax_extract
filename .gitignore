@@ -22,3 +22,6 @@ backups/
 
 # gold-label drafts (client data + predictions)
 gold_draft/
+
+# browser extractor's downloaded libraries (tools/fetch_web_deps.py)
+device/web/vendor/

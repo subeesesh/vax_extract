@@ -39,9 +39,11 @@ def _nullable(t: dict) -> dict:
     return {"anyOf": [t, {"type": "null"}]}
 
 
-def output_schema(targets: Optional[list[str]] = None) -> dict:
-    """JSON Schema for constrained decoding: no malformed JSON, no repair round-trip, and match names
-    restricted to the requested names."""
+def output_schema(targets: Optional[list[str]] = None, expansion: Optional[dict] = None) -> dict:
+    """JSON Schema for constrained decoding: no malformed JSON, no repair round-trip, match names restricted to
+    the requested names and `covers` to the diseases of their definitions."""
+    diseases = list(dict.fromkeys(d for alts in (expansion or {}).values() for a in alts or []
+                                  for d in a.get("diseases") or [] if d))
     s, i = _nullable({"type": "string"}), _nullable({"type": "integer"})
     name = {"type": "string", "enum": list(targets)} if targets else {"type": "string"}
 
@@ -51,6 +53,9 @@ def output_schema(targets: Optional[list[str]] = None) -> dict:
     match = obj({"name": name, "shown_by": s, "partial": {"type": "boolean"}, "duration_months": i})
     event = obj({"raw_name": {"type": "string"}, "kind": {"type": "string", "enum": ["vaccine", "diagnostic", "other"]},
                  "given_date": s, "due_date": s, "interval_text": s, "duration_months": i,
+                 **({"covers": {"type": "array", "items": obj({"disease": {"type": "string", "enum": diseases},
+                                                                "shown_by": s})}}
+                    if targets and diseases else {}),
                  "matches": {"type": "array", "items": match, **({} if targets else {"maxItems": 0})}})
     pet = obj({**{k: s for k in ("name", "species", "breed", "sex", "weight", "color", "microchipNumber")},
                "events": {"type": "array", "items": event}})
@@ -234,7 +239,7 @@ def extract(cfg: LlmConfig, text: str, targets: Optional[list[str]] = None):
         total[k] += int(usage0.get(k, 0) or 0)
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt(text, targets, expansion)}]
-    schema = output_schema(targets)
+    schema = output_schema(targets, expansion)
     out, usage = _post(cfg, messages, schema)
     for k in total:
         total[k] += int(usage.get(k, 0) or 0)

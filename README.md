@@ -105,7 +105,7 @@ documents. Assumes Document AI runs a Custom Extractor (Form Parser is the same 
 ($0.15 / $1.25) where latency doesn't matter.
 
 ## How to run
-Use the project's virtual environment (`.venv`); the system Python lacks the dependencies (e.g. PyMuPDF).
+Use the project's virtual environment (`.venv`); the system Python lacks the dependencies (e.g. pypdfium2).
 ```
 python -m venv .venv
 .venv\Scripts\activate                 # Windows;  source .venv/bin/activate on Linux/macOS

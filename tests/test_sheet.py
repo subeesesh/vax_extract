@@ -55,3 +55,17 @@ def test_no_requested_names_gives_one_row_per_printed_vaccination(tmp_path):
     assert [(r["Immunization_Type_Name"], r["status"]) for r in got] == [("RABIES 3YR", "Extracted"), ("DA2PP", "Needs review")]
     assert got[0]["Expiration_date"].date().isoformat() == "2027-03-01"
     assert [v["name"] for v in json.loads(got[0]["final_json"])["pets"][0]["vaccinations"]] == ["RABIES 3YR", "DA2PP"]
+
+
+def test_document_level_doubt_keeps_rows_from_verified(tmp_path):
+    from vaxextract.schema import Meta
+    p = tmp_path / "s.xlsx"
+    res = _result()
+    res.meta = Meta(needsHumanReview=True, reviewReasons=["pet named in the document but not extracted: Mila"])
+    res.data.pets[0].vaccinations[1].needsHumanReview = True  # a requested name whose printed row may be missed
+    res.data.pets[0].vaccinations[1].reviewReasons = ["possible missed row: Bordetella 01/02/26"]
+    update_sheet(p, res, "a.jpg", "vx")
+    rab, bord = _rows(p)
+    assert (rab["status"], rab["is_verified_by_ai"]) == ("Needs review", False)
+    assert rab["Results - Comment"].endswith("document: pet named in the document but not extracted: Mila")
+    assert bord["status"] == "Needs review" and "possible missed row" in bord["Results - Comment"]

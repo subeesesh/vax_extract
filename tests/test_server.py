@@ -58,7 +58,7 @@ def test_extract_slim_and_full(monkeypatch):
             name="Luna", species="dog",
             vaccinations=[Vaccination(name="DHLPP / FVRCP", partialMatch=True, matchedComponents=comp,
                                       dateAdministered="2026-02-28", expirationDate="2027-02-28"),
-                          Vaccination(name="Rabies", needsHumanReview=True, reviewReasons=["no dates"]),
+                          Vaccination(name="Rabies"),
                           Vaccination(name="Lepto", matchedComponents=comp, dateAdministered="2026-02-28",
                                       expirationDate="2029-02-28")],
             printedRows=[
@@ -81,6 +81,30 @@ def test_extract_slim_and_full(monkeypatch):
     r = c.post("/api/extract", files={"file": ("a.pdf", b"%PDF")}, data={"targets": "Rabies", "full": "true"})
     assert {"meta", "tokenUsage"} <= r.json().keys() and r.json()["data"]["pets"][0]["species"] == "dog"
     assert r.json()["output"] == slim.json()  # the final JSON rides along for the UI
+
+
+def test_extract_tokens_endpoint(monkeypatch):
+    seen = {}
+
+    def fake(doc, cfg, targets=None, ocr_seconds=0.0):
+        seen.update(kind=doc.kind, texts=[t.text for t in doc.pages[0].tokens], targets=targets, ocr=ocr_seconds)
+        return Result(data=Data(pets=[Pet(name="Luna", printedRows=[VaccinationEvent(rawName="RABIES 3YR")])]))
+
+    monkeypatch.setattr(server, "extract_document", fake)
+    monkeypatch.setattr(server.Config, "from_env", classmethod(lambda cls: None))
+    monkeypatch.delenv("VAX_SHEET", raising=False)
+    c = TestClient(server.app)
+    body = {"targets": ["Rabies", " "], "document": {"kind": "image", "ocrSeconds": 2.0, "pages": [{"source": "ocr", "tokens": [
+        {"text": "RABIES 3YR", "poly": [[0, 0], [100, 0], [100, 20], [0, 20]], "conf": 0.9}]}]}}
+    r = c.post("/api/extract-tokens", json=body)
+    assert r.status_code == 200 and r.json()["pets"][0]["name"] == "Luna"
+    assert seen == {"kind": "image", "texts": ["RABIES 3YR"], "targets": ["Rabies"], "ocr": 2.0}
+    assert "meta" in c.post("/api/extract-tokens", json={**body, "full": True}).json()
+
+    sideways = [{"text": "word", "box": [10, i * 100, 30, i * 100 + 90]} for i in range(6)]
+    r = c.post("/api/extract-tokens", json={"document": {"kind": "image", "pages": [{"source": "ocr", "tokens": sideways}]}})
+    assert r.status_code == 422 and r.json()["detail"]["retry"] == [{"page": 0, "reason": "rotate"}]
+    assert c.post("/api/extract-tokens", json={"document": {"kind": "image", "pages": []}}).status_code == 422
 
 
 def test_layout_only_needs_no_llm(monkeypatch):
